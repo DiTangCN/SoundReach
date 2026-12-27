@@ -59,6 +59,11 @@ public record Policy(int sendRadius, int audibleRadius, float volume, VanillaMod
         return new Policy(value, Math.min(audibleRadius, value), volume, vanillaMode);
     }
 
+    /** The radius command changes the whole spatial envelope together; finer tuning uses audible separately. */
+    public Policy withRadius(int value) {
+        return new Policy(value, value, volume, vanillaMode);
+    }
+
     public Policy withAudibleRadius(int value) {
         return new Policy(sendRadius, value, volume, vanillaMode);
     }

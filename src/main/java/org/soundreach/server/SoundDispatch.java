@@ -38,16 +38,19 @@ public final class SoundDispatch {
     private static final class Receipt {
         final ServerGamePacketListenerImpl connection;
         Policy applied; // companion multiplier currently attached to this client's instance; null means vanilla
-        Receipt(ServerGamePacketListenerImpl connection, Policy applied) {
+        boolean active; // vanilla instance is playing; policy-muted companions keep theirs and stay active
+        Receipt(ServerGamePacketListenerImpl connection, Policy applied, boolean active) {
             this.connection = connection;
             this.applied = applied;
+            this.active = active;
         }
     }
 
     private static final class Playback {
         final Map<UUID, Receipt> recipients = new HashMap<>();
         Policy appliedPolicy;
-        Playback(Policy policy) { appliedPolicy = policy; }
+        final int songId; // original 1010 data, needed to start the same track again on a vanilla client
+        Playback(Policy policy, int songId) { appliedPolicy = policy; this.songId = songId; }
     }
 
     public static void playNote(ServerLevel level, Entity except, double x, double y, double z,
@@ -88,7 +91,7 @@ public final class SoundDispatch {
         Policy policy = RegionService.resolve(level, pos.getX(), pos.getY(), pos.getZ(), SoundKind.JUKEBOX)
                 .map(RegionConfig.Resolved::policy).orElse(null);
         ClientboundLevelEventPacket packet = new ClientboundLevelEventPacket(1010, pos, data, false);
-        Playback current = new Playback(policy);
+        Playback current = new Playback(policy, data);
         Playback previous = takeRecord(level, pos);
         // Vanilla broadcast measures from the integer block corner; keep that exact event origin.
         double eventX = pos.getX(), eventY = pos.getY(), eventZ = pos.getZ();
@@ -105,7 +108,7 @@ public final class SoundDispatch {
                 ServerPlayNetworking.send(player, PolicyPayload.start(policy, SoundKind.JUKEBOX, pos.asLong()));
                 Diagnostics.log("jukebox={} action=START recipient={} send={} audible={} volume={}", pos.asLong(), player.getName().getString(), policy.sendRadius(), policy.audibleRadius(), policy.volume());
             }
-            current.recipients.put(player.getUUID(), new Receipt(player.connection, companion ? policy : null));
+            current.recipients.put(player.getUUID(), new Receipt(player.connection, companion ? policy : null, true));
             player.connection.send(packet);
         }
         if (previous != null) {
@@ -126,7 +129,7 @@ public final class SoundDispatch {
     /**
      * Called on the server thread after a successful RegionService update. Reconciles every
      * still-playing jukebox because a region priority/bounds/remove edit can change its effective policy.
-     * Expansion only applies to future starts: a client that never received 1010 cannot join mid-track.
+     * Only recipients that already received this playback can be reconciled; nobody joins mid-track from thin air.
      */
     public static void onRegionsChanged(MinecraftServer server) {
         for (Map.Entry<ResourceKey<Level>, Map<BlockPos, Playback>> dimension : PLAYING_JUKEBOXES.entrySet()) {
@@ -146,6 +149,7 @@ public final class SoundDispatch {
 
     private static void reconcile(MinecraftServer server, ServerLevel level, BlockPos pos, Playback playback, Policy target) {
         ClientboundLevelEventPacket stop = new ClientboundLevelEventPacket(1011, pos, 0, false);
+        ClientboundLevelEventPacket restart = new ClientboundLevelEventPacket(1010, pos, playback.songId, false);
         double eventX = pos.getX(), eventY = pos.getY(), eventZ = pos.getZ();
         var iterator = playback.recipients.entrySet().iterator();
         while (iterator.hasNext()) {
@@ -160,24 +164,38 @@ public final class SoundDispatch {
             }
             double distance = Math.sqrt(player.distanceToSqr(eventX, eventY, eventZ));
             boolean companion = CompanionRegistry.isCompanion(player);
-            JukeboxReconcile.Action action = JukeboxReconcile.decide(companion, receipt.applied, target, distance, SoundKind.JUKEBOX.vanillaNaturalRange());
+            JukeboxReconcile.Action action = JukeboxReconcile.decide(companion, receipt.applied, receipt.active, target, distance, SoundKind.JUKEBOX.vanillaNaturalRange());
             switch (action) {
                 case KEEP -> { }
                 case ATTACH -> {
                     // target is non-null whenever ATTACH is returned.
                     ServerPlayNetworking.send(player, PolicyPayload.update(target, pos.asLong()));
                     receipt.applied = target;
+                    receipt.active = true;
                     Diagnostics.log("jukebox={} action=UPDATE recipient={} send={} audible={} volume={}", pos.asLong(), player.getName().getString(), target.sendRadius(), target.audibleRadius(), target.volume());
                 }
                 case RESTORE -> {
                     ServerPlayNetworking.send(player, PolicyPayload.restore(pos.asLong()));
                     receipt.applied = null;
+                    receipt.active = true;
                     Diagnostics.log("jukebox={} action=RESTORE recipient={}", pos.asLong(), player.getName().getString());
                 }
                 case STOP -> {
                     player.connection.send(stop);
                     iterator.remove();
                     Diagnostics.log("jukebox={} action=STOP recipient={}", pos.asLong(), player.getName().getString());
+                }
+                case HALT -> {
+                    player.connection.send(stop);
+                    receipt.active = false;
+                    Diagnostics.log("jukebox={} action=HALT recipient={} (retained for resume)", pos.asLong(), player.getName().getString());
+                }
+                case RESTART -> {
+                    // Vanilla cannot seek or unmute a stopped channel. Re-entering the original audience
+                    // starts the same song again from its beginning; companions above resume mid-track.
+                    player.connection.send(restart);
+                    receipt.active = true;
+                    Diagnostics.log("jukebox={} action=RESTART recipient={}", pos.asLong(), player.getName().getString());
                 }
             }
         }
@@ -199,8 +217,8 @@ public final class SoundDispatch {
             return;
         }
         ClientboundLevelEventPacket packet = new ClientboundLevelEventPacket(1011, pos, data, false);
-        // Deliberately no distance/config test: every original recipient still in this dimension is stopped,
-        // including companions whose playback was muted or restored to vanilla audio while still tracked.
+        // Deliberately no distance/config test: every recipient still in this dimension is stopped,
+        // including muted companions and vanilla clients already halted by a policy edit (1011 is idempotent).
         for (Map.Entry<UUID, Receipt> entry : playback.recipients.entrySet()) {
             ServerPlayer player = level.getServer().getPlayerList().getPlayer(entry.getKey());
             if (player != null && player.connection == entry.getValue().connection

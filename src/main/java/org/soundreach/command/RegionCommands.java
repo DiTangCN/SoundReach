@@ -59,7 +59,7 @@ public final class RegionCommands {
                 .then(Commands.literal("radius").then(Commands.argument("value", IntegerArgumentType.integer(0, Policy.MAX_RADIUS)).executes(ctx -> {
                     String id = StringArgumentType.getString(ctx, "id");
                     int value = IntegerArgumentType.getInteger(ctx, "value");
-                    return commit(ctx, c -> c.updatePolicy(id, kind, p -> p.withSendRadius(value)), id + " " + kind.commandName() + ": sendRadius=" + value);
+                    return commit(ctx, c -> c.updatePolicy(id, kind, p -> p.withRadius(value)), id + " " + kind.commandName() + ": sendRadius=" + value + ", audibleRadius=" + value);
                 })))
                 .then(Commands.literal("audible").then(Commands.argument("value", IntegerArgumentType.integer(0, Policy.MAX_RADIUS)).executes(ctx -> {
                     String id = StringArgumentType.getString(ctx, "id");

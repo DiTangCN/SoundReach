@@ -177,54 +177,86 @@ class CoreTest {
         return new Policy(send, audible, volume, mode);
     }
 
-    @Test void playingCompanionJukeboxReceivesUpdatesForGainRangeAndMode() {
+    @Test void radiusCommandRestoresWholeEnvelopeAfterShrink() {
+        Policy original = new Policy(160, 160, 1.0f, KEEP);
+        Policy small = original.withRadius(24);
+        assertEquals(new Policy(24, 24, 1.0f, KEEP), small);
+        assertEquals(original, small.withRadius(160), "expanding radius also restores the audible slope");
+        Policy custom = new Policy(160, 80, 0.5f, FOLLOW);
+        assertEquals(new Policy(40, 40, 0.5f, FOLLOW), custom.withRadius(40));
+        assertEquals(new Policy(160, 160, 0.5f, FOLLOW), custom.withRadius(40).withRadius(160));
+        assertEquals(new Policy(40, 40, 0.5f, FOLLOW), custom.withSendRadius(40));
+    }
+
+    @Test void playingCompanionKeepsItsChannelWhenPolicyBecomesSilentAndResumesOnExpand() {
         Policy original = juke(160, 160, 1.0f, KEEP);
         Policy quieter = juke(160, 160, 0.25f, KEEP);
         Policy shorter = juke(80, 60, 0.25f, KEEP);
-        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(true, original, original, 50, 64));
-        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, quieter, 50, 64));
-        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, shorter, 50, 64));
-        // The listener still has its channel; shortening the radius below its distance withdraws the instance.
-        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(true, original, shorter, 80, 64));
-        // Changing only vanillaMode never strips a companion's channel; at d=A it fades to zero but stays updatable.
-        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, juke(160, 40, 1, FOLLOW), juke(160, 40, 1, KEEP), 40, 64));
-        // Volume/audible zero are UPDATEs, not STOPs or suppress-at-start, so unmuting can resume this stream.
-        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, juke(160, 160, 0, KEEP), 20, 64));
-        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, juke(160, 0, 1, KEEP), 20, 64));
-        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, juke(160, 0, 1, KEEP), original, 20, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(true, original, true, original, 50, 64));
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, true, quieter, 50, 64));
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, true, shorter, 50, 64));
+        // A listener beyond the new send radius is faded to zero on its existing channel, never stopped.
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, true, shorter, 80, 64));
+        Policy radius40 = original.withRadius(40);
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, true, radius40, 100, 64));
+        // The receipt still carries the last applied policy; re-expanding mid-track is an UPDATE, not a restart.
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(true, radius40, true, radius40, 100, 64));
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, radius40, true, original.withRadius(160), 100, 64));
+        // Changing only vanillaMode never strips a companion's channel.
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, juke(160, 40, 1, FOLLOW), true, juke(160, 40, 1, KEEP), 40, 64));
+        // Volume/audible zero are UPDATEs too, so unmuting can resume this stream.
+        Policy muted = juke(160, 160, 0, KEEP);
+        Policy zeroSlope = juke(160, 0, 1, KEEP);
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, true, muted, 20, 64));
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, true, zeroSlope, 20, 64));
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, zeroSlope, true, original, 20, 64));
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, muted, true, original, 20, 64));
     }
 
-    @Test void playingOriginalJukeboxNeverGetsPrivateDataAndDisableRestoresVanillaAudio() {
+    @Test void vanillaClientIsHaltedOnceAndCanRestartOnlyWhileAlreadyTracked() {
         Policy expanded = juke(160, 160, 0.5f, FOLLOW);
-        // Vanilla clients keep their original packets and native attenuation regardless of V or A.
-        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, expanded, 50, 64));
-        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, expanded, 70, 64));
-        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(false, null, expanded, 160, 64));
-        // Shrinking below their distance is the only way to stop an already playing vanilla recipient.
+        // An original client ignores V/A; beyond R it is stopped now but its receipt survives for a later expansion.
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, true, expanded, 50, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, true, expanded, 70, 64), "still inside the configured send radius");
+        assertEquals(JukeboxReconcile.Action.HALT, JukeboxReconcile.decide(false, null, true, expanded, 160, 64), "strict send boundary");
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, false, expanded, 160, 64), "no repeated 1011");
+        assertEquals(JukeboxReconcile.Action.RESTART, JukeboxReconcile.decide(false, null, false, expanded.withRadius(160), 70, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, true, expanded.withRadius(160), 70, 64));
         Policy shortFollow = juke(24, 24, 1, FOLLOW);
-        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(false, null, shortFollow, 24, 64));
-        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, shortFollow, 23.9, 64));
-        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, juke(24, 24, 1, KEEP), 40, 64));
-        // A companion was at distance 50 under the policy, then the owner disabled it.
-        Policy applied = juke(160, 160, 0.3f, KEEP);
-        assertEquals(JukeboxReconcile.Action.RESTORE, JukeboxReconcile.decide(true, applied, null, 50, 64));
-        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(true, applied, null, 64, 64));
-        // A vanilla-only client with no applied multiplier never needs a RESTORE payload.
-        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, null, 50, 64));
-        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(false, null, null, 70, 64));
+        assertEquals(JukeboxReconcile.Action.HALT, JukeboxReconcile.decide(false, null, true, shortFollow, 24, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, false, shortFollow, 24, 64));
+        assertEquals(JukeboxReconcile.Action.RESTART, JukeboxReconcile.decide(false, null, false, shortFollow, 23.9, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, true, shortFollow, 23.9, 64));
+        // keep-original protects the full native audience on shrink, but expansion still uses R as its upper bound.
+        Policy shortKeep = juke(24, 24, 1, KEEP);
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, true, shortKeep, 40, 64));
+        assertEquals(JukeboxReconcile.Action.HALT, JukeboxReconcile.decide(false, null, true, shortKeep, 64, 64));
+        assertEquals(JukeboxReconcile.Action.RESTART, JukeboxReconcile.decide(false, null, false, shortKeep, 63.999, 64));
+        // Removing a custom policy leaves a live vanilla client alone; vanilla handles its own natural falloff.
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, true, null, 50, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, true, null, 70, 64));
+        assertEquals(JukeboxReconcile.Action.RESTART, JukeboxReconcile.decide(false, null, false, null, 63.999, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, false, null, 64, 64));
+        // Defensive: a vanilla-only connection must never keep a channel that still has a private multiplier.
+        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(false, originalForGuard(), true, shortKeep, 10, 64));
     }
 
-    @Test void jukeboxReconcileUsesStrictBoundariesAndRejectsInvalidDistances() {
-        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(true, juke(160, 160, 1, KEEP), juke(160, 160, 1, KEEP), 160, 64));
-        assertEquals(JukeboxReconcile.Action.RESTORE, JukeboxReconcile.decide(true, juke(160, 160, 1, KEEP), null, 63.999, 64));
-        assertEquals(JukeboxReconcile.Action.RESTORE, JukeboxReconcile.decide(true, juke(24, 24, 1, FOLLOW), null, 20, 64));
-        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(false, null, new Policy(24, 24, 1, KEEP), 63.999, 64));
-        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(false, null, null, 64, 64));
+    private static Policy originalForGuard() {
+        return juke(160, 160, 1, KEEP);
+    }
+
+    @Test void jukeboxReconcileUsesStrictBoundariesAndDisableStillStopsOutsideVanillaRange() {
+        Policy original = juke(160, 160, 1, KEEP);
+        // Same already-muted policy at the far edge is a no-op; a new policy still gets delivered for muting.
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(true, original, true, original, 160, 64));
+        assertEquals(JukeboxReconcile.Action.ATTACH, JukeboxReconcile.decide(true, original, true, original.withVolume(0.5f), 500, 64));
+        assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(true, original, true, null, 64, 64));
+        assertEquals(JukeboxReconcile.Action.RESTORE, JukeboxReconcile.decide(true, original, true, null, 63.999, 64));
+        assertEquals(JukeboxReconcile.Action.KEEP, JukeboxReconcile.decide(true, null, true, null, 50, 64));
+        assertEquals(JukeboxReconcile.Action.RESTORE, JukeboxReconcile.decide(true, juke(24, 24, 1, FOLLOW), true, null, 20, 64));
         for (double invalid : new double[] { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, -0.001 }) {
-            assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(true, juke(160, 160, 1, KEEP), juke(160, 160, 1, KEEP), invalid, 64));
+            assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(true, original, true, original, invalid, 64));
+            assertEquals(JukeboxReconcile.Action.STOP, JukeboxReconcile.decide(false, null, true, original, invalid, 64));
         }
-        // Defensive pure-logic case: if a multiplier was ever attached to a now non-companion receipt, it is removed.
-        // Production receipts only assign a non-null applied value to verified companions, so no private packet is sent here.
-        assertEquals(JukeboxReconcile.Action.RESTORE, JukeboxReconcile.decide(false, juke(160, 160, 1, KEEP), juke(160, 160, 1, KEEP), 10, 64));
     }
 }

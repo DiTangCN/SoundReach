@@ -10,7 +10,8 @@ import org.soundreach.core.Policy;
 import org.soundreach.core.PolicyAction;
 
 /**
- * Tracks the jukeboxes actually playing in this companion client, including vanilla-policy ones.
+ * Applies server gain/range on real channels and tracks jukeboxes actually playing in this companion client,
+ * including vanilla-policy ones. Every targeted note is applied once to its own channel on allocation too.
  * Packets can arrive before the vanilla 1010 creates its sound instance, so a pending START is
  * kept in the same slot until forJukeboxSong opens it. All map access is synchronized; the audio
  * thread reads the volatile policy stored on the instance. Channel updates run on the vanilla
@@ -83,6 +84,15 @@ public final class ClientJukeboxAudio {
             // Initial apply is queued after play's own setVolume/linearAttenuation task, so our latest policy wins.
             handle.execute(channel -> apply(engine, instance, channel));
         }
+    }
+
+    /**
+     * Notes are immutable one-shot events and need no update slot. Their vanilla channel setup is followed by
+     * the same explicit gain/linear-distance application used for a jukebox, on the same channel executor.
+     */
+    public static void startedNote(SoundInstance instance, SoundEngine engine, ChannelAccess.ChannelHandle handle) {
+        if (!(instance instanceof PolicyAccess access) || access.soundreach$getPolicy() == null) return;
+        handle.execute(channel -> apply(engine, instance, channel));
     }
 
     public static void closed(SoundInstance instance) {

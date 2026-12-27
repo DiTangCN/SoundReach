@@ -42,22 +42,16 @@ public abstract class SoundEngineMixin implements GainAccess {
     @Inject(method = PLAY, at = @At("RETURN"))
     private void soundreach$end(SoundInstance instance, CallbackInfoReturnable<SoundEngine.PlayResult> cir) {
         try {
-            if (cir.getReturnValue() == SoundEngine.PlayResult.STARTED
-                    && instance instanceof PolicyAccess access && access.soundreach$isJukebox()) {
+            if (cir.getReturnValue() == SoundEngine.PlayResult.STARTED && instance instanceof PolicyAccess access) {
                 ChannelAccess.ChannelHandle handle = this.instanceToChannel.get(instance);
-                if (handle != null) ClientJukeboxAudio.started(instance, (SoundEngine) (Object) this, handle);
+                if (handle != null) {
+                    if (access.soundreach$isJukebox()) ClientJukeboxAudio.started(instance, (SoundEngine) (Object) this, handle);
+                    else ClientJukeboxAudio.startedNote(instance, (SoundEngine) (Object) this, handle);
+                }
             }
         } finally {
             SoundEngineState.CURRENT.remove();
         }
-    }
-
-    @Redirect(method = PLAY, at = @At(value = "INVOKE", target = "Ljava/lang/Math;max(FF)F", ordinal = 0))
-    private static float soundreach$attenuationDistance(float first, float second) {
-        Policy policy = SoundEngineState.CURRENT.get();
-        if (policy == null) return Math.max(first, second);
-        // OpenAL must not receive a zero maximum distance. A zero audible radius is muted by gain instead.
-        return policy.audibleRadius() > 0 ? (float) policy.audibleRadius() : 1.0f;
     }
 
     @Redirect(method = PLAY, at = @At(value = "INVOKE", target = "Lnet/minecraft/client/sounds/SoundEngine;calculateVolume(FLnet/minecraft/sounds/SoundSource;)F"))
@@ -68,7 +62,7 @@ public abstract class SoundEngineMixin implements GainAccess {
         float gain = vanilla * policy.volume();
         if (gain == 0.0f && vanilla != 0.0f && (policy.volume() == 0.0f || policy.audibleRadius() == 0)) {
             // Vanilla refuses to allocate a channel for zero gain. Keep a real stream for a muted
-            // policy so a later UPDATE can unmute it; started() immediately queues its true gain (0).
+            // policy/channel so a later UPDATE can unmute a jukebox; the explicit apply immediately queues gain 0.
             return Float.MIN_NORMAL;
         }
         return gain;
