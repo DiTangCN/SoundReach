@@ -43,6 +43,10 @@ processResources {
     filesMatching('fabric.mod.json') {
         expand 'version': version
     }
+    // Keep the MIT notice with every distributed binary and source archive.
+    from('LICENSE') {
+        into 'META-INF'
+    }
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -54,6 +58,12 @@ java {
     withSourcesJar()
     sourceCompatibility = JavaVersion.VERSION_25
     targetCompatibility = JavaVersion.VERSION_25
+}
+
+tasks.named('sourcesJar') {
+    from('LICENSE') {
+        into 'META-INF'
+    }
 }
 
 test {

@@ -5,6 +5,7 @@
   "name": "SoundReach",
   "description": "Per-region sound event send range and companion-client linear attenuation for note blocks and jukeboxes.",
   "authors": ["SoundReach contributors"],
+  "license": "MIT",
   "environment": "*",
   "entrypoints": {
     "main": ["org.soundreach.SoundReach"],
