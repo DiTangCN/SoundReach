@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "package": "org.soundreach.client.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "ClientLevelMixin",
+    "SimpleSoundInstanceMixin",
+    "SoundEngineMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

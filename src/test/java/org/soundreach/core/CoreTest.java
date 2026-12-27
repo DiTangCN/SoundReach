@@ -1,0 +1,174 @@
+package org.soundreach.core;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+
+class CoreTest {
+    private static final VanillaMode KEEP = VanillaMode.KEEP_ORIGINAL;
+    private static final VanillaMode FOLLOW = VanillaMode.FOLLOW_RANGE;
+    private static final Bounds BOX = Bounds.corners(0, 64, 0, 10, 70, 10);
+
+    @Test void policyValidatesEveryRangeAndHasNoImplicitMode() {
+        Policy p = new Policy(160, 160, 1.0f, KEEP);
+        assertEquals(160, p.sendRadius());
+        assertThrows(ConfigException.class, () -> new Policy(-1, 0, 1, KEEP));
+        assertThrows(ConfigException.class, () -> new Policy(1025, 0, 1, KEEP));
+        assertThrows(ConfigException.class, () -> new Policy(10, 11, 1, FOLLOW));
+        assertThrows(ConfigException.class, () -> new Policy(10, -1, 1, FOLLOW));
+        assertThrows(ConfigException.class, () -> new Policy(10, 10, -0.01f, KEEP));
+        assertThrows(ConfigException.class, () -> new Policy(10, 10, 4.01f, KEEP));
+        assertThrows(ConfigException.class, () -> new Policy(10, 10, Float.NaN, KEEP));
+        assertThrows(ConfigException.class, () -> new Policy(10, 10, Float.POSITIVE_INFINITY, KEEP));
+        assertThrows(ConfigException.class, () -> new Policy(10, 10, 1, null));
+        assertEquals(0.0f, new Policy(0, 0, -0.0f, KEEP).volume());
+        assertDoesNotThrow(() -> new Policy(0, 0, 0, FOLLOW));
+        assertDoesNotThrow(() -> new Policy(1024, 1024, 4, KEEP));
+        assertThrows(ConfigException.class, () -> VanillaMode.parse("keep"));
+    }
+
+    @Test void targetFormulaKeepsOriginalOnShrinkOnlyWhenRequested() {
+        Policy expanded = new Policy(160, 160, 1.0f, KEEP);
+        assertTrue(expanded.allowsOriginalPacket(47.9, 48));
+        assertTrue(expanded.allowsOriginalPacket(127.9, 48));
+        assertTrue(expanded.allowsCompanion(159.99));
+        assertFalse(expanded.allowsOriginalPacket(160, 48));
+        assertFalse(expanded.allowsCompanion(160));
+
+        Policy shrinkKeep = new Policy(24, 24, 1.0f, KEEP);
+        assertTrue(shrinkKeep.allowsOriginalPacket(0, 48));
+        assertTrue(shrinkKeep.allowsOriginalPacket(24, 48));
+        assertTrue(shrinkKeep.allowsOriginalPacket(47.999, 48));
+        assertFalse(shrinkKeep.allowsOriginalPacket(48, 48));
+        // KEEP_ORIGINAL never shrinks the vanilla packet audience, even for a sound with a 64-block baseline.
+        assertTrue(shrinkKeep.allowsOriginalPacket(63.999, 64));
+        assertFalse(shrinkKeep.allowsOriginalPacket(64, 64));
+        assertTrue(shrinkKeep.allowsCompanion(23.999));
+        assertFalse(shrinkKeep.allowsCompanion(24));
+
+        Policy shrinkFollow = new Policy(24, 24, 1.0f, FOLLOW);
+        assertTrue(shrinkFollow.allowsOriginalPacket(23.999, 48));
+        assertFalse(shrinkFollow.allowsOriginalPacket(24, 48));
+        assertTrue(shrinkFollow.allowsCompanion(23.999));
+        assertFalse(shrinkFollow.allowsCompanion(24));
+
+        Policy zero = new Policy(0, 0, 1.0f, KEEP);
+        assertTrue(zero.allowsOriginalPacket(47.9, 48));
+        assertFalse(zero.allowsCompanion(0));
+        assertFalse(zero.allowsOriginalPacket(-1, 48));
+    }
+
+    @Test void companionGainIsLinearFadeTimesBaseAndVolume() {
+        Policy p = new Policy(160, 160, 1.0f, KEEP);
+        assertEquals(1.0, p.companionGain(1.0, 0.0), 1e-9);
+        assertEquals(0.5, p.companionGain(1.0, 80.0), 1e-9);
+        assertEquals(0.25, p.companionGain(0.5, 80.0), 1e-9);
+        assertEquals(0.6875, p.companionGain(1.0, 50.0), 1e-9);
+        assertEquals(0.0, p.companionGain(1.0, 160.0), 0.0);
+        assertEquals(0.0, p.companionGain(1.0, 500.0), 0.0);
+        assertEquals(0.5, p.withVolume(2.0f).companionGain(1.0, 120.0), 1e-9);
+        assertEquals(0.0, p.withVolume(0.0f).companionGain(1.0, 0.0), 0.0);
+        assertEquals(0.0, p.withAudibleRadius(0).companionGain(1.0, 0.0), 0.0);
+        Policy shorter = new Policy(160, 40, 1.0f, KEEP);
+        assertEquals(0.0, shorter.companionGain(1.0, 40.0), 0.0);
+        assertEquals(0.5, shorter.companionGain(1.0, 20.0), 1e-9);
+        assertTrue(shorter.allowsCompanion(100), "audibleRadius must not stop packet delivery");
+    }
+
+    @Test void boundsAreInclusiveAndNormalisedByCorners() {
+        Bounds b = Bounds.corners(10, 70, -5, 0, 64, 10);
+        assertEquals(new Bounds(0, 64, -5, 10, 70, 10), b);
+        assertTrue(b.contains(0, 64, -5));
+        assertTrue(b.contains(10, 70, 10));
+        assertFalse(b.contains(11, 70, 10));
+        assertFalse(b.contains(0, 63, -5));
+        assertThrows(ConfigException.class, () -> new Bounds(1, 0, 0, 0, 0, 0));
+    }
+
+    @Test void mutationsValidateAndNeverPartiallyChangePreviousSnapshot() {
+        RegionConfig empty = RegionConfig.EMPTY;
+        RegionConfig one = empty.create("home", "minecraft:overworld");
+        assertTrue(empty.regions().isEmpty());
+        assertNull(one.find("home").orElseThrow().bounds());
+        assertTrue(one.resolve("minecraft:overworld", 1, 65, 1, SoundKind.NOTES).isEmpty());
+        Policy p = new Policy(160, 160, 1.0f, KEEP);
+        RegionConfig configured = one.setBounds("home", BOX).setPolicy("home", SoundKind.NOTES, p);
+        assertEquals(p, configured.find("home").orElseThrow().notes());
+        assertNull(one.find("home").orElseThrow().notes());
+        assertThrows(ConfigException.class, () -> one.setBounds("missing", BOX));
+        assertThrows(ConfigException.class, () -> one.create("home", "minecraft:the_nether"));
+        assertTrue(one.regions().containsKey("home"));
+        assertFalse(one.regions().isEmpty());
+        assertThrows(UnsupportedOperationException.class, () -> configured.regions().clear());
+        assertThrows(ConfigException.class, () -> configured.updatePolicy("home", SoundKind.JUKEBOX, x -> x));
+        assertThrows(ConfigException.class, () -> configured.setPolicy("home", SoundKind.NOTES, new Policy(24, 25, 1, KEEP)));
+        assertEquals(configured, configured.setPolicy("home", SoundKind.JUKEBOX, null));
+        assertEquals(configured.find("home").orElseThrow().notes(), p);
+    }
+
+    @Test void overlappingRegionsUsePriorityThenSmallestIdAndCanFallBackOnDisable() {
+        Policy high = new Policy(160, 120, 2.0f, KEEP);
+        Policy low = new Policy(24, 24, 1.0f, FOLLOW);
+        RegionConfig cfg = RegionConfig.EMPTY
+                .create("zeta", "minecraft:overworld").setBounds("zeta", BOX).setPriority("zeta", 5).setPolicy("zeta", SoundKind.NOTES, high)
+                .create("alpha", "minecraft:overworld").setBounds("alpha", BOX).setPriority("alpha", 5).setPolicy("alpha", SoundKind.NOTES, high)
+                .create("other-dim", "minecraft:the_nether").setBounds("other-dim", BOX).setPriority("other-dim", 99).setPolicy("other-dim", SoundKind.NOTES, high)
+                .create("low", "minecraft:overworld").setBounds("low", Bounds.corners(1, 1, 1, 3, 3, 3)).setPriority("low", 1).setPolicy("low", SoundKind.NOTES, low);
+        assertEquals("alpha", cfg.resolve("minecraft:overworld", 2, 65, 2, SoundKind.NOTES).orElseThrow().region().id());
+        assertEquals("alpha", cfg.resolve("minecraft:overworld", 0, 64, 0, SoundKind.NOTES).orElseThrow().region().id());
+        assertTrue(cfg.resolve("minecraft:overworld", 11, 65, 2, SoundKind.NOTES).isEmpty());
+        assertEquals("other-dim", cfg.resolve("minecraft:the_nether", 2, 65, 2, SoundKind.NOTES).orElseThrow().region().id());
+        assertTrue(cfg.resolve("minecraft:overworld", 2, 65, 2, SoundKind.JUKEBOX).isEmpty());
+        assertEquals(List.of("alpha", "low", "other-dim", "zeta"), List.copyOf(cfg.regions().keySet()));
+        RegionConfig disabled = cfg.setPolicy("alpha", SoundKind.NOTES, null).setPolicy("zeta", SoundKind.NOTES, null);
+        assertTrue(disabled.resolve("minecraft:overworld", 2, 65, 2, SoundKind.NOTES).isEmpty());
+        assertEquals("low", disabled.resolve("minecraft:overworld", 2, 2, 2, SoundKind.NOTES).orElseThrow().region().id());
+        assertTrue(disabled.resolve("minecraft:overworld", 8, 65, 2, SoundKind.NOTES).isEmpty());
+        assertEquals("alpha", cfg.resolve("minecraft:overworld", 2, 65, 2, SoundKind.NOTES).orElseThrow().region().id());
+        RegionConfig removed = cfg.remove("alpha").remove("zeta").setPriority("low", 100);
+        assertTrue(removed.resolve("minecraft:overworld", 8, 65, 2, SoundKind.NOTES).isEmpty());
+        assertEquals(low, removed.resolve("minecraft:overworld", 2, 2, 2, SoundKind.NOTES).orElseThrow().policy());
+    }
+
+    @Test void independentKindsAndUpdatesPreserveOtherFields() {
+        Policy notes = new Policy(160, 160, 1.0f, KEEP);
+        Policy juke = new Policy(24, 24, 1.0f, FOLLOW);
+        RegionConfig cfg = RegionConfig.EMPTY.create("area", "minecraft:overworld").setBounds("area", BOX).setPriority("area", 7)
+                .setPolicy("area", SoundKind.NOTES, notes).setPolicy("area", SoundKind.JUKEBOX, juke);
+        RegionConfig updated = cfg.updatePolicy("area", SoundKind.NOTES, p -> p.withSendRadius(80).withAudibleRadius(40).withVolume(0.5f).withVanillaMode(FOLLOW));
+        Region region = updated.find("area").orElseThrow();
+        assertEquals(new Policy(80, 40, 0.5f, FOLLOW), region.notes());
+        assertEquals(juke, region.jukebox());
+        assertEquals(BOX, region.bounds());
+        assertEquals(7, region.priority());
+        assertEquals(notes, cfg.find("area").orElseThrow().notes());
+        assertEquals(Optional.of(juke), Optional.ofNullable(region.policy(SoundKind.JUKEBOX)));
+    }
+
+    @Test void jsonRoundTripIsLosslessStableAndRejectsBadSchemas() {
+        Policy notes = new Policy(160, 160, 1.25f, KEEP);
+        Policy juke = new Policy(24, 16, 0.0f, FOLLOW);
+        RegionConfig cfg = RegionConfig.EMPTY.create("empty", "minecraft:the_end")
+                .create("stage", "minecraft:overworld").setBounds("stage", Bounds.corners(1, 2, 3, 4, 5, 6)).setPriority("stage", 12)
+                .setPolicy("stage", SoundKind.NOTES, notes).setPolicy("stage", SoundKind.JUKEBOX, juke);
+        String encoded = RegionJson.encode(cfg);
+        assertEquals(cfg, RegionJson.decode(encoded));
+        assertEquals(encoded, RegionJson.encode(RegionJson.decode(encoded)));
+        assertTrue(encoded.contains("\"schemaVersion\": 1"));
+        assertNull(RegionJson.decode(encoded).find("empty").orElseThrow().bounds());
+        assertThrows(ConfigException.class, () -> RegionJson.decode("{"));
+        assertThrows(ConfigException.class, () -> RegionJson.decode("{}"));
+        assertThrows(ConfigException.class, () -> RegionJson.decode(encoded.replace("\"schemaVersion\": 1", "\"schemaVersion\": 2")));
+        assertThrows(ConfigException.class, () -> RegionJson.decode(encoded.replace("keep-original", "keep")));
+        assertThrows(ConfigException.class, () -> RegionJson.decode(encoded.replace("\"volume\": 1.25", "\"volume\": \"loud\"")));
+        assertThrows(ConfigException.class, () -> RegionJson.decode(encoded.replace("\"sendRadius\": 160", "\"sendRadius\": 160.5")));
+        assertThrows(ConfigException.class, () -> RegionJson.decode(encoded.replace("\"sendRadius\": 160", "\"sendRadius\": 9999")));
+        assertThrows(ConfigException.class, () -> RegionJson.decode(encoded.replace("minecraft:the_end", " ")));
+        assertThrows(ConfigException.class, () -> RegionJson.decode("[]"));
+        RegionConfig forward = RegionJson.decode(encoded.replace("\"priority\": 12", "\"priority\": 12, \"futureField\": true"));
+        assertEquals(cfg, forward);
+    }
+}

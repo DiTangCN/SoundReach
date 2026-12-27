@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "soundreach",
+  "version": "${version}",
+  "name": "SoundReach",
+  "description": "Per-region sound event send range and companion-client linear attenuation for note blocks and jukeboxes.",
+  "authors": ["SoundReach contributors"],
+  "environment": "*",
+  "entrypoints": {
+    "main": ["org.soundreach.SoundReach"],
+    "client": ["org.soundreach.client.SoundReachClient"]
+  },
+  "mixins": [
+    "soundreach.mixins.json",
+    {"config": "soundreach.client.mixins.json", "environment": "client"}
+  ],
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "26.1.2",
+    "java": ">=25",
+    "fabric-networking-api-v1": "*",
+    "fabric-lifecycle-events-v1": "*",
+    "fabric-command-api-v2": "*",
+    "fabric-resource-loader-v1": "*",
+    "fabric-resource-loader-v0": "*"
+  }
+}
