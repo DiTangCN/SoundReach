@@ -1,10 +1,9 @@
 package org.soundreach.server;
 
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.core.BlockPos;
@@ -15,23 +14,41 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
+import org.soundreach.Diagnostics;
+import org.soundreach.core.JukeboxReconcile;
 import org.soundreach.core.Policy;
 import org.soundreach.core.RegionConfig;
 import org.soundreach.core.SoundKind;
 import org.soundreach.net.CompanionRegistry;
-import org.soundreach.net.HelloPayload;
 import org.soundreach.net.PolicyPayload;
 import org.soundreach.persist.RegionService;
 
-/** Server-thread-only packet selection. Original packets are rebuilt byte-for-byte from the vanilla constructor. */
+/** Server-thread-only packet selection. Vanilla packets are rebuilt with their vanilla constructors. */
 public final class SoundDispatch {
-    private static final Map<ResourceKey<Level>, Map<BlockPos, Set<UUID>>> PLAYING_JUKEBOXES = new HashMap<>();
+    private static final Map<ResourceKey<Level>, Map<BlockPos, Playback>> PLAYING_JUKEBOXES = new HashMap<>();
     private SoundDispatch() {}
+
+    /** A receipt is bound to the connection that received the 1010, never just to a reusable player UUID. */
+    private static final class Receipt {
+        final ServerGamePacketListenerImpl connection;
+        Policy applied; // companion multiplier currently attached to this client's instance; null means vanilla
+        Receipt(ServerGamePacketListenerImpl connection, Policy applied) {
+            this.connection = connection;
+            this.applied = applied;
+        }
+    }
+
+    private static final class Playback {
+        final Map<UUID, Receipt> recipients = new HashMap<>();
+        Policy appliedPolicy;
+        Playback(Policy policy) { appliedPolicy = policy; }
+    }
 
     public static void playNote(ServerLevel level, Entity except, double x, double y, double z,
             Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed) {
@@ -51,13 +68,9 @@ public final class SoundDispatch {
             double vanillaRange = sound.value().getRange(volume);
             boolean allow = companion ? policy.allowsCompanion(distance) : policy.allowsOriginalPacket(distance, vanillaRange);
             if (!allow) continue;
-            if (companion) ServerPlayNetworking.send(player, payload(policy, SoundKind.NOTES, seed));
+            if (companion) ServerPlayNetworking.send(player, PolicyPayload.start(policy, SoundKind.NOTES, seed));
             player.connection.send(packet);
         }
-    }
-
-    private static PolicyPayload payload(Policy policy, SoundKind kind, long key) {
-        return new PolicyPayload(HelloPayload.PROTOCOL_VERSION, kind.ordinal(), policy.sendRadius(), policy.audibleRadius(), policy.volume(), policy.vanillaMode().ordinal(), key);
     }
 
     /** Redirect entry for the two JukeboxSongPlayer call sites. */
@@ -72,12 +85,12 @@ public final class SoundDispatch {
     }
 
     private static void startJukebox(ServerLevel level, BlockPos pos, int data, Entity except) {
-        Optional<RegionConfig.Resolved> found = RegionService.resolve(level, pos.getX(), pos.getY(), pos.getZ(), SoundKind.JUKEBOX);
-        Policy policy = found.map(RegionConfig.Resolved::policy).orElse(null);
+        Policy policy = RegionService.resolve(level, pos.getX(), pos.getY(), pos.getZ(), SoundKind.JUKEBOX)
+                .map(RegionConfig.Resolved::policy).orElse(null);
         ClientboundLevelEventPacket packet = new ClientboundLevelEventPacket(1010, pos, data, false);
-        Set<UUID> recipients = new HashSet<>();
-        Set<UUID> previous = takeRecord(level, pos);
-        // Vanilla ServerLevel.levelEvent / PlayerList.broadcast measure from the integer block corner.
+        Playback current = new Playback(policy);
+        Playback previous = takeRecord(level, pos);
+        // Vanilla broadcast measures from the integer block corner; keep that exact event origin.
         double eventX = pos.getX(), eventY = pos.getY(), eventZ = pos.getZ();
         for (ServerPlayer player : level.getServer().getPlayerList().getPlayers()) {
             if (player == except || !player.level().dimension().equals(level.dimension())) continue;
@@ -85,46 +98,115 @@ public final class SoundDispatch {
             boolean companion = policy != null && CompanionRegistry.isCompanion(player);
             boolean allow = policy == null
                     ? distance < SoundKind.JUKEBOX.vanillaNaturalRange()
-                    : companion ? policy.allowsCompanion(distance) : policy.allowsOriginalPacket(distance, SoundKind.JUKEBOX.vanillaNaturalRange());
+                    : companion ? policy.allowsCompanion(distance)
+                            : policy.allowsOriginalPacket(distance, SoundKind.JUKEBOX.vanillaNaturalRange());
             if (!allow) continue;
-            if (companion) ServerPlayNetworking.send(player, payload(policy, SoundKind.JUKEBOX, pos.asLong()));
-            recipients.add(player.getUUID());
+            if (companion) {
+                ServerPlayNetworking.send(player, PolicyPayload.start(policy, SoundKind.JUKEBOX, pos.asLong()));
+                Diagnostics.log("jukebox={} action=START recipient={} send={} audible={} volume={}", pos.asLong(), player.getName().getString(), policy.sendRadius(), policy.audibleRadius(), policy.volume());
+            }
+            current.recipients.put(player.getUUID(), new Receipt(player.connection, companion ? policy : null));
             player.connection.send(packet);
         }
         if (previous != null) {
-            // Listeners dropped by the new policy must not keep hearing the old song. Players who remain
-            // receive the new 1010 (which replaces the old instance); previous-only players receive 1011.
-            previous.removeAll(recipients);
-            if (!previous.isEmpty()) {
-                ClientboundLevelEventPacket stop = new ClientboundLevelEventPacket(1011, pos, 0, false);
-                for (ServerPlayer player : level.getServer().getPlayerList().getPlayers()) {
-                    if (previous.contains(player.getUUID())) player.connection.send(stop);
+            // A repeated 1010 replaces the old instance. Players excluded by the new start do not receive it.
+            for (Map.Entry<UUID, Receipt> entry : previous.recipients.entrySet()) {
+                if (current.recipients.containsKey(entry.getKey())) continue;
+                ServerPlayer old = level.getServer().getPlayerList().getPlayer(entry.getKey());
+                Receipt receipt = entry.getValue();
+                if (old != null && old.connection == receipt.connection) {
+                    old.connection.send(new ClientboundLevelEventPacket(1011, pos, 0, false));
+                    Diagnostics.log("jukebox={} action=STOP_ON_REPLACE recipient={}", pos.asLong(), old.getName().getString());
                 }
             }
         }
-        PLAYING_JUKEBOXES.computeIfAbsent(level.dimension(), ignored -> new HashMap<>()).put(pos.immutable(), recipients);
+        PLAYING_JUKEBOXES.computeIfAbsent(level.dimension(), ignored -> new HashMap<>()).put(pos.immutable(), current);
     }
 
-    private static Set<UUID> takeRecord(ServerLevel level, BlockPos pos) {
-        Map<BlockPos, Set<UUID>> byPosition = PLAYING_JUKEBOXES.get(level.dimension());
+    /**
+     * Called on the server thread after a successful RegionService update. Reconciles every
+     * still-playing jukebox because a region priority/bounds/remove edit can change its effective policy.
+     * Expansion only applies to future starts: a client that never received 1010 cannot join mid-track.
+     */
+    public static void onRegionsChanged(MinecraftServer server) {
+        for (Map.Entry<ResourceKey<Level>, Map<BlockPos, Playback>> dimension : PLAYING_JUKEBOXES.entrySet()) {
+            ServerLevel level = server.getLevel(dimension.getKey());
+            if (level == null) continue;
+            for (Map.Entry<BlockPos, Playback> entry : dimension.getValue().entrySet()) {
+                BlockPos pos = entry.getKey();
+                Playback playback = entry.getValue();
+                Policy target = RegionService.resolve(level, pos.getX(), pos.getY(), pos.getZ(), SoundKind.JUKEBOX)
+                        .map(RegionConfig.Resolved::policy).orElse(null);
+                if (Objects.equals(playback.appliedPolicy, target)) continue;
+                reconcile(server, level, pos, playback, target);
+                playback.appliedPolicy = target;
+            }
+        }
+    }
+
+    private static void reconcile(MinecraftServer server, ServerLevel level, BlockPos pos, Playback playback, Policy target) {
+        ClientboundLevelEventPacket stop = new ClientboundLevelEventPacket(1011, pos, 0, false);
+        double eventX = pos.getX(), eventY = pos.getY(), eventZ = pos.getZ();
+        var iterator = playback.recipients.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<UUID, Receipt> entry = iterator.next();
+            Receipt receipt = entry.getValue();
+            ServerPlayer player = server.getPlayerList().getPlayer(entry.getKey());
+            if (player == null || player.connection != receipt.connection
+                    || !player.level().dimension().equals(level.dimension())) {
+                // Offline or reconnected with a fresh client state: the old instance is gone.
+                iterator.remove();
+                continue;
+            }
+            double distance = Math.sqrt(player.distanceToSqr(eventX, eventY, eventZ));
+            boolean companion = CompanionRegistry.isCompanion(player);
+            JukeboxReconcile.Action action = JukeboxReconcile.decide(companion, receipt.applied, target, distance, SoundKind.JUKEBOX.vanillaNaturalRange());
+            switch (action) {
+                case KEEP -> { }
+                case ATTACH -> {
+                    // target is non-null whenever ATTACH is returned.
+                    ServerPlayNetworking.send(player, PolicyPayload.update(target, pos.asLong()));
+                    receipt.applied = target;
+                    Diagnostics.log("jukebox={} action=UPDATE recipient={} send={} audible={} volume={}", pos.asLong(), player.getName().getString(), target.sendRadius(), target.audibleRadius(), target.volume());
+                }
+                case RESTORE -> {
+                    ServerPlayNetworking.send(player, PolicyPayload.restore(pos.asLong()));
+                    receipt.applied = null;
+                    Diagnostics.log("jukebox={} action=RESTORE recipient={}", pos.asLong(), player.getName().getString());
+                }
+                case STOP -> {
+                    player.connection.send(stop);
+                    iterator.remove();
+                    Diagnostics.log("jukebox={} action=STOP recipient={}", pos.asLong(), player.getName().getString());
+                }
+            }
+        }
+    }
+
+    private static Playback takeRecord(ServerLevel level, BlockPos pos) {
+        Map<BlockPos, Playback> byPosition = PLAYING_JUKEBOXES.get(level.dimension());
         if (byPosition == null) return null;
-        Set<UUID> previous = byPosition.remove(pos);
+        Playback previous = byPosition.remove(pos);
         if (byPosition.isEmpty()) PLAYING_JUKEBOXES.remove(level.dimension());
         return previous;
     }
 
     private static void stopJukebox(ServerLevel level, BlockPos pos, int data) {
-        Set<UUID> recipients = takeRecord(level, pos);
-        if (recipients == null) {
+        Playback playback = takeRecord(level, pos);
+        if (playback == null) {
             // No record (for example an event started before a server lifecycle reset): preserve vanilla stop.
             level.levelEvent(null, 1011, pos, data);
             return;
         }
         ClientboundLevelEventPacket packet = new ClientboundLevelEventPacket(1011, pos, data, false);
-        // Deliberately no distance/dimension/config test: every original recipient still online is stopped.
-        for (ServerPlayer player : level.getServer().getPlayerList().getPlayers()) {
-            if (recipients.contains(player.getUUID())) player.connection.send(packet);
+        // Deliberately no distance/config test: every original recipient still in this dimension is stopped,
+        // including companions whose playback was muted or restored to vanilla audio while still tracked.
+        for (Map.Entry<UUID, Receipt> entry : playback.recipients.entrySet()) {
+            ServerPlayer player = level.getServer().getPlayerList().getPlayer(entry.getKey());
+            if (player != null && player.connection == entry.getValue().connection
+                    && player.level().dimension().equals(level.dimension())) player.connection.send(packet);
         }
+        Diagnostics.log("jukebox={} action=STOP recipients={}", pos.asLong(), playback.recipients.size());
     }
 
     public static void clear() {

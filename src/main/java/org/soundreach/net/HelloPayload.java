@@ -8,7 +8,8 @@ import net.minecraft.resources.Identifier;
 
 /** C2S declaration. Protocol compatibility is checked again by the server; this only advertises support. */
 public record HelloPayload(int protocolVersion) implements CustomPacketPayload {
-    public static final int PROTOCOL_VERSION = 1;
+    /** v2 adds START / UPDATE / RESTORE so an already playing jukebox can be changed live. */
+    public static final int PROTOCOL_VERSION = 2;
     public static final HelloPayload CURRENT = new HelloPayload(PROTOCOL_VERSION);
     @Override
     public Type<HelloPayload> type() { return TYPE; }

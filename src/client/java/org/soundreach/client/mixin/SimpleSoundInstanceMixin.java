@@ -6,6 +6,7 @@ import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.phys.Vec3;
+import org.soundreach.client.ClientJukeboxAudio;
 import org.soundreach.client.ClientPolicyState;
 import org.soundreach.client.PolicyAccess;
 import org.soundreach.core.Policy;
@@ -18,7 +19,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(SimpleSoundInstance.class)
 public abstract class SimpleSoundInstanceMixin implements PolicyAccess {
-    @Unique private Policy soundreach$policy;
+    @Unique private volatile Policy soundreach$policy;
+    @Unique private boolean soundreach$jukebox;
+    @Unique private long soundreach$jukeboxKey;
 
     @Override
     public Policy soundreach$getPolicy() {
@@ -28,6 +31,22 @@ public abstract class SimpleSoundInstanceMixin implements PolicyAccess {
     @Override
     public void soundreach$setPolicy(Policy policy) {
         soundreach$policy = policy;
+    }
+
+    @Override
+    public boolean soundreach$isJukebox() {
+        return soundreach$jukebox;
+    }
+
+    @Override
+    public long soundreach$getJukeboxKey() {
+        return soundreach$jukeboxKey;
+    }
+
+    @Override
+    public void soundreach$markJukebox(long blockPosKey) {
+        soundreach$jukebox = true;
+        soundreach$jukeboxKey = blockPosKey;
     }
 
     @Inject(method = "<init>(Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FFLnet/minecraft/util/RandomSource;DDD)V", at = @At("RETURN"))
@@ -41,7 +60,8 @@ public abstract class SimpleSoundInstanceMixin implements PolicyAccess {
         SimpleSoundInstance instance = cir.getReturnValue();
         if (instance == null) return;
         long key = BlockPos.asLong((int) Math.floor(pos.x), (int) Math.floor(pos.y), (int) Math.floor(pos.z));
-        Policy policy = ClientPolicyState.takeJukebox(key);
-        if (policy != null) ((PolicyAccess) instance).soundreach$setPolicy(policy);
+        PolicyAccess access = (PolicyAccess) instance;
+        access.soundreach$markJukebox(key);
+        ClientJukeboxAudio.opened(instance, key);
     }
 }

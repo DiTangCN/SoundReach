@@ -6,6 +6,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import org.soundreach.core.RegionConfig;
 import org.soundreach.core.SoundKind;
+import org.soundreach.server.SoundDispatch;
 
 /** Small integration facade; persistence is owned by the overworld data storage, independent of event dimension. */
 public final class RegionService {
@@ -25,7 +26,11 @@ public final class RegionService {
     }
 
     public static RegionConfig update(MinecraftServer server, UnaryOperator<RegionConfig> operation) {
-        return data(server).update(operation);
+        RegionConfig next = data(server).update(operation);
+        // Only after validation/save-marking succeeded. The same server thread immediately
+        // reconciles active jukebox instances affected by policy, priority, bounds or removal changes.
+        SoundDispatch.onRegionsChanged(server);
+        return next;
     }
 
     public static String dimension(ServerLevel level) {

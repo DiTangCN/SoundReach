@@ -1,120 +1,196 @@
 # SoundReach
 
-面向 **Minecraft Java 26.1.2 / Fabric** 的服务端音符盒、唱片机声音事件发送范围控制。纯数据包无法改变服务端给谁发声音包，也无法给客户端补充衰减参数，所以本项目交付的是 **服务端必须安装的 Fabric 模组 + 可选的配套客户端模组**（同一个 JAR）。
+面向 **Minecraft Java 26.1.2 / Fabric** 的区域化声音范围控制：让服务器管理员按区域分别调整**音符盒**与**唱片机**的声音事件发送范围，并可选择为安装了配套客户端的玩家提供更远、可实时调节的线性音量衰减。
 
-> 状态：开发版 0.1.0-dev。API 与指令可能在稳定版前调整。
+> 当前为开发版 **0.2.0-dev**。接口与指令在稳定前仍可能调整。本项目不是纯数据包：原版的服务端广播算法和客户端衰减都不能由数据包替换。实际交付的是**服务端安装的 Fabric 模组 + 同一个 JAR 在客户端提供可选配套功能**；未安装模组的原版客户端可以正常进服，保持原版听感。
 
-## 它做什么
+- 想安装后马上用：看[安装](#安装)和[指令](#指令与示例)。
+- 想知道自然衰减公式、协议和内部实现：看 [技术设计](docs/TECHNICAL.md)。
 
-- 服务端在音符盒发声、唱片机开始/停止事件发生时，查询声源方块所在位置命中的区域。
-- 只筛选**该事件的原版声音包/方块事件包**发给哪些玩家；不改原版包的字段，也不改变原版客户端自然听距。未配置或事件不命中区域时走原版逻辑。
-- 配套客户端向服务端握手，只对收到的授权事件应用区域的 `audibleRadius` 线性衰减与 `volume` 倍率。滑杆即时刷新也保留该增益。
-- 区域、维度和优先级保存在世界数据中，重启与资源重载不会丢失区域定义；临时声学参数不落盘。
+## 两个数字，两种客户端
 
-原版基线来自 26.1.2 官方 JAR 字节码：音符盒服务端按 `volume 3.0 × 16 = 48` 格广播；唱片机事件包固定按 **64** 格广播，不是 48。服务端筛选采用三维欧氏距离，边界是严格的 `distance < 半径`。音符盒广播以玩家位置计算距离；唱片机事件包以方块整数坐标 `pos.x/y/z` 为广播中心（客户端实际从方块中心播音）。普通音符盒原版自然听距为 48；自定义头颅音效若带独立固定声程，`keep-original` 保留该真实自然声程。
-
-## 两端的实际听感
-
-设区域对某种声音配置了 `sendRadius=R`、`audibleRadius=A`、`volume=V`：
-
-| 客户端 | 是否收到 | 听到的音量与范围 |
+| 声音 | 原版发包半径 | 说明 |
 | --- | --- | --- |
-| 未安装客户端模组（原版可正常进入） | 仅当 `d < L`，其中 `keep-original` 时 `L=max(R, B)`，`follow-range` 时 `L=R` | 包保持原版，所以仍在原版自然听距 `B`（音符盒 48、唱片机 64）内按原版衰减；超出 `B` 即使收到也听不见 |
-| 已握手并确认同一协议版本的配套客户端 | 仅当 `d < R` | 增益 = 原版基础增益 × `V` × `max(0, 1 - d/A)`；`d >= A`、`V=0` 或 `A=0` 时不启动该实例；超出 `R` 连包也不发 |
+| 音符盒 | 48 格 | 普通音符盒的服务端广播范围。 |
+| 唱片机起播/停止事件 | 64 格 | 原版事件包固定 64，不是 48。 |
 
-- `R > B` 扩容：例 `R=160, A=160, V=1`。48/64 格内的原版客户端保持各自原版表现；配套客户端在 160 格内全部按 160 线性衰减。扩容时两种模式给原版客户端的收包上限都是 `R`。
-- `R < B` 缩容，**每个区域、每种声音分别显式选择**：
-  - `keep-original`：原版客户端仍在原自然范围 `B` 内收包并保持原版；配套客户端只到 `R` 收包，并在 `A` 处衰减到零。例如音符盒 `R=24, A=24, V=1, keep-original`：原版客户端 48 格内保持原版，配套客户端从 24 格起无声。
-  - `follow-range`：原版客户端也只收到 `d<R` 的包，因此从 `R` 起无声；配套客户端也只在 `d<R` 内播放，并在 `A` 处线性衰减到零。例 `R=24, A=24, V=1, follow-range`：两类客户端都从 24 格起无声。
-- 没有“原版客户端静默缩小”的默认值：`enable` 必须写 `keep-original` 或 `follow-range`，否则指令不完整。
-- `V` 是服务端下发的额外倍率，叠加在客户端原版基础增益（音量选项、类别音量、主音量等原版分项之后）上，不是把原版基础增益替换成 `V`。范围：R、A 为 0..1024 的整数且 `A<=R`；V 为 0..4 的有限数。原版客户端不受 `V` 影响。
-- 唱片机的原版基础增益已经含其资源定义的音量（原版为 4，经原版计算方法钳制在类别增益内）；配套客户端只额外乘 `V` 和自定义线性衰减，不另加一次固定的 4。
+服务端按玩家到事件广播原点的三维直线距离判断，边界是 **严格小于**，距离恰好等于半径时不发送。一个区域对某种声音设置下面四项：
 
-说明：服务端筛选用玩家位置，客户端 OpenAL 实际按收听者位置与实例距离衰减，因此二者在玩家移动时可能有一个身位的正常差异；本模组不改变客户端原版的非空间化/相对坐标等处理。只处理音符盒的原版 `playSeededSound` 路径和唱片机的原版 1010/1011 事件路径。`/playsound`、其他方块、其他模组自行发送的声音不在范围内；资源包替换唱片曲目仍然工作，但玩法或数据包中不经过这两条路径的自定义发声不受控。
+| 参数 | 含义 | 取值 |
+| --- | --- | --- |
+| `sendRadius`（R） | 服务端发送范围；也是配套客户端能否收到该事件的上限 | 整数 0..1024 |
+| `audibleRadius`（A） | 配套客户端的线性可听半径：R 内多远衰减到无声 | 整数 0..R |
+| `volume`（V） | 配套客户端在原版基础音量上额外乘的倍率 | 有限数 0..4 |
+| `vanillaMode` | 特指**未安装客户端模组的原版客户端**怎样收包 | `keep-original` 或 `follow-range`，必须显式选 |
 
-## 安装与构建
+两种客户端分别得到什么：
 
-要求：服务端与需要远听/自定义衰减的客户端都使用 Minecraft 26.1.2、Java 25、Fabric Loader >=0.19.3；两者都安装 Fabric API。最终 Linux 服务器使用的 Loader 0.19.3 满足要求；没有要求必须升级到更新 Loader。
+| 客户端 | 哪些距离收得到 | 实际听到什么 |
+| --- | --- | --- |
+| 原版客户端 / 只装了服务端的玩家 | `keep-original`：`d < max(R, 原版自然声程)`；`follow-range`：`d < R` | 收到的是原版声音包，按原版自然声程衰减。音符盒通常听到 48 格，唱片机通常 64 格；**V 和 A 不改变原版客户端**。 |
+| 已握手的配套客户端 | 仅 `d < R`，两种模式都一样 | 服务端补充的增益与半径生效：基础音量 × V，再线性衰减到 A 处为零。 |
 
-```bash
-# 在项目目录；首次需要网络下载 Gradle/Minecraft 依赖
-./gradlew build
-# 可分发 JAR: build/libs/soundreach-0.1.0-dev.jar
-```
+R、A、V 三项**只对配套客户端**有意义；`vanillaMode` 只决定原版客户端还能不能收到包。配套客户端不需要在本地配置任何半径，参数随服务端策略下发。
 
-- 服务端：把可分发 JAR 与 Fabric API 放进服务端/客户端的 `mods`。只装服务端的玩家是原版客户端，同样能进服；只装客户端不会生效。两端都装时客户端在进入游戏后自动发送版本握手。
-- 当前是可本地构建的开发版，尚未发布到 Modrinth/CurseForge。Linux 端把同一个 JAR 放入 `mods` 并确保安装匹配的 Fabric API，不需要修改服务端核心 JAR；若由运维人员部署，可先在测试存档验证听感再切换正式存档。
-- 构建 JAR 同时含服务端与可选客户端入口，服务端无需安装客户端独有依赖之外的组件。Fabric API 聚合 JAR 已包含本模组声明的联网、生命周期、命令、资源加载模块；若自行裁剪 Fabric API，请保留这些模块。
-- 每次修改存档配置前建议备份世界。删除本模组的 JAR 后，原版不知道这些配置，所有声音回到原版全范围广播；存档里的区域文件可保留，以便重新安装。
+### 放大、缩小怎么选
 
-## 指令
+- **放大到 160**：例如 `R=160, A=160, V=1`。原版客户端超过自身自然声程（48/64）虽然可能仍收到包，却听不见，听感保持原版；配套客户端可以在 160 格内连续听到衰减。两种模式在扩容时给原版客户端的收包上限都是 R。
+- **缩小到 24，但原版客户端仍按原版玩**：`R=24, A=24, V=1, keep-original`。原版客户端仍在自然声程内收包、原版衰减；配套客户端只发到 24 格内，并在 24 格处衰减到零。**这不是两边都 24**。
+- **让两类客户端都从 24 起无声**：`R=24, A=24, V=1, follow-range`。超过或等于 24 格的配套客户端不发，原版客户端也不发；如果有正在播放的唱片受影响，会立即停止。想缩小原版客户端的范围，必须明确选 `follow-range`，没有隐式默认。
 
-根权限为原版 gamemaster 级别（权限等级 2）。指令既有聊天反馈也可作为服务器控制台指令。ID 为 1..32 个小写字母、数字、`_.-`；`create/remove/list/info` 是保留字。
+> 服务器发不发包和客户端能不能听见是两件事。原版客户端的自然声程不会被“放大”；要在更远处听到，服务器端和需要远听的玩家都需要安装本模组。
 
-```mcfunction
-/soundreach region create <id>
-/soundreach region remove <id>
-/soundreach region list
-/soundreach region info <id>
-/soundreach region <id> bounds <from> <to>
-/soundreach region <id> priority <value>
-/soundreach region <id> notes enable <sendRadius> <audibleRadius> <volume> <keep-original|follow-range>
-/soundreach region <id> notes radius <value>
-/soundreach region <id> notes audible <value>
-/soundreach region <id> notes volume <value>
-/soundreach region <id> notes vanilla-mode <keep-original|follow-range>
-/soundreach region <id> notes disable
-# jukebox 子命令与 notes 完全同形：
-/soundreach region <id> jukebox enable <sendRadius> <audibleRadius> <volume> <keep-original|follow-range>
-/soundreach region <id> jukebox radius <value>
-/soundreach region <id> jukebox audible <value>
-/soundreach region <id> jukebox volume <value>
-/soundreach region <id> jukebox vanilla-mode <keep-original|follow-range>
-/soundreach region <id> jukebox disable
-```
+## 安装
 
-### 示例
+两端要求：Minecraft Java **26.1.2**、Java **25**、Fabric Loader **≥0.19.3**、Fabric API。项目按正式版 26.1.2 的官方名称开发，不使用 Yarn 映射名。
+
+1. 备份世界。
+2. **服务端**：把 SoundReach JAR 和适用于 26.1.2 的 Fabric API 放进服务端 `mods`。只装服务端时功能已可用：原版客户端可进服，接受区域路由与原版衰减。
+3. **可选配套客户端**：同一个 SoundReach JAR 和 Fabric API 放进客户端 `mods`。进入服务器后会自动发送协议 v2 握手；只有握手成功的客户端才应用 A、V 及实时调整。只装客户端而服务端未装，不会生效。
+4. 从 **0.1.0-dev 升级**：服务端和配套客户端都换成 0.2.0-dev（或更新）的同一个 JAR，并重启。旧协议 v1 没有实时更新，不能与新服务端混用配套功能。
+
+不需要替换服务端核心 JAR。构建版 JAR 位于 `build/libs/soundreach-0.2.0-dev.jar`；GitHub 源码仓库的构建方式见[开发](#开发)。删除模组后所有声音回到原版；区域定义仍留在存档里，重新安装后可读回。
+
+## 指令与示例
+
+根指令为 `/soundreach`，需要原版 **gamemaster（权限等级 2）**。服务器控制台也可执行。区域 ID 为 1..32 个小写字母、数字、`_.-`；`create/remove/list/info` 是保留字。运行时执行的不是有效指令或参数越界，会整体拒绝，不留下半套配置。
+
+### 创建区域并配置
 
 ```mcfunction
-# 以管理员执行指令的位置所在维度创建一个区域，边界为包含端点的方块坐标
+# 创建一个区域；它属于执行此指令时所在的维度
 /soundreach region create plaza
-/soundreach region plaza bounds -128 60 -128 128 100 128
-/soundreach region plaza notes enable 160 160 1.0 keep-original
-/soundreach region plaza jukebox enable 160 160 1.0 follow-range
-/soundreach region info plaza
 
-# 一个只缩小音符盒配套客户端范围的区域；原版客户端保持原版
+# 两个角用方块坐标，包含端点；自动归一化大小角
+/soundreach region plaza bounds -128 60 -128 128 100 128
+
+# 给这个区域的音符盒启用策略：发送160，配套可听160，音量×1，原版客户端收包范围随160扩展
+/soundreach region plaza notes enable 160 160 1.0 keep-original
+
+# 给唱片机启用策略：发送160，配套线性衰减到160，音量×1；缩小时原版客户端也跟随发送范围
+/soundreach region plaza jukebox enable 160 160 1.0 follow-range
+
+/soundreach region info plaza
+/soundreach region list
+```
+
+- `bounds` 是同一维度内的含端点方块盒子，按**声源方块坐标**命中；可以用相对坐标。`create` 记录执行时的维度（例如 `minecraft:overworld`），控制台通常落在主世界；其他维度要分别创建区域。
+- 新区域默认没有边界、两种声音都未启用。先 `bounds`，再按需 `enable`；可以只配置音符盒或只配置唱片机。
+- 同一维度、同一种声音被多个区域覆盖时取 `priority` 最大者，平手取 ID 字典序最小者。音符盒和唱片机的命中互不影响。
+- `notes` 与 `jukebox` 的子命令完全同形：`enable/radius/audible/volume/vanilla-mode/disable`。
+
+### 运行中微调
+
+```mcfunction
+# 配套客户端正在听的唱片：改音量倍率、缩短线性可听距离（立即作用于已开播的实例）
+/soundreach region plaza jukebox volume 0.5
+/soundreach region plaza jukebox audible 80
+
+# 把发送范围从160压到24：audible 会自动压到不超过24
+/soundreach region plaza jukebox radius 24
+
+# 想恢复更远的配套可听距离，先扩大发送范围，再显式调回可听半径
+/soundreach region plaza jukebox radius 160
+/soundreach region plaza jukebox audible 160
+
+# 原版客户端也收缩到新的发送范围；若在播放，范围外的收件人会立即停止
+/soundreach region plaza jukebox vanilla-mode follow-range
+
+# 只关闭唱片机的自定义策略，回退到更低优先级区域或原版
+/soundreach region plaza jukebox disable
+
+# 管理区域本身
+/soundreach region plaza priority 10
+/soundreach region list
+/soundreach region info plaza
+/soundreach region plaza remove
+```
+
+- 单改指令在当前值上更新一个字段，其余字段不变。`enable` 重新建立整套策略；`disable` 删除这一声音在该区域的策略，可能让更低优先级的已启用区域接管。
+- `radius` 调小时会自动把 `audible` 降到不超过新 R；之后单独调大 `radius` **不会自动恢复** A，需另调 `audible`。`audible` 不能大于当前 R；`volume` 必须在 0..4；范围整数不能越界。
+- 音符盒的修改从**下一次发声**生效，每次音符盒事件都按最新策略查询。唱片机在播放中修改见下节。
+
+### 缩小的两种典型用法
+
+```mcfunction
+# 安静广场：只约束配套客户端，原版客户端仍在48格内正常听
 /soundreach region create quiet
 /soundreach region quiet bounds ~ ~ ~ ~16 ~ ~
 /soundreach region quiet notes enable 24 24 1.0 keep-original
 
-# 另一个让两类客户端都在 24 格起无声的区域
-/soundreach region create quieter
-/soundreach region quieter bounds 300 60 300 320 80 320
-/soundreach region quieter notes enable 24 24 1.0 follow-range
-
-# 运行时微调走 SendCommandFeedback 反馈；省略末项表示在当前已有策略上单改
-/soundreach region quiet notes radius 32
-/soundreach region quiet notes audible 20
-/soundreach region quiet notes volume 0.75
-/soundreach region quiet notes vanilla-mode follow-range
-/soundreach region quiet notes disable
-/soundreach region quieter jukebox disable
-/soundreach region quieter priority 10
-/soundreach region quieter remove
+# 严格半径：音符盒在24格处两类客户端都不再收到新的发声
+/soundreach region create strict
+/soundreach region strict bounds 300 60 300 320 80 320
+/soundreach region strict notes enable 24 24 1.0 follow-range
 ```
 
-`bounds` 的两个坐标可以是玩家上下文中带相对坐标的方块坐标，自动归一化最小/最大角；方块坐标闭区间，覆盖声源方块整数坐标。`create` 时记录当前执行维度的 id（例如 `minecraft:overworld`），其他维度需重建相应区域。创建后区域默认未设置边界、两种策略均关闭，直到指定 `bounds` 并 `enable`。
+`follow-range` 对已经是原版客户端的玩家表现为“少发原版包”；对正在播放的唱片，服务端会给因此失去资格的收件人发原版停止事件，避免已经收到的循环音乐继续播下去。
 
-`priority` 为 0..1000000；同一维度、同一声音种类被多个有边界的区域同时覆盖时，取优先级最高者，平手取 ID 字典序最小者。`notes` 与 `jukebox` 分开匹配，可以只配置其一。`disable` 只清除该声音的自定义策略，使其回退原版（可能命中更低优先级的已启用区域）。`radius` 调小时会把该声音的 `audibleRadius` 一并压到不超过新的发送半径；若想保留原来的可听距离，需要再调大 `audible`，但它始终不得超过 `sendRadius`。例如 `sendRadius=160, audibleRadius=160` 时执行 `radius 20` 得 `20/20`；`radius 160` 后 `audible` 仍为 20，再显式 `audible 160` 才恢复。非法修改（例如 `audible > send`、超出范围、未知区域）整体拒绝且不产生部分更新。运行时修改在下一个声音事件生效；已开始循环播放的唱片只会在下一次开始/停止/重载路由时按新规则处理，不会在编辑指令时强行截断其他玩家的音乐。
+## 播放中的唱片机：哪些即时生效，哪些要重新起播
 
-服务端不会给未完成握手的客户端下发私有策略包；协议版本不一致或畸形参数会被忽略并回退客户端原有播放行为。策略只在每事件独立的包中附带，不依赖客户端全局修改某个坐标半径。临时参数有过期时间和容量上限，断开、资源重载、客户端停止时清空等待表；服务端停止/启动时清空周期状态及握手表。玩家离开后重进需重新握手。
+0.2.0-dev 修复了 0.1.0-dev 只能影响新开播实例的问题。唱片机起播后，无需重播即可对**已收到该次起播的收件人**生效：
 
-## 数据与开发
+| 你在唱片播放时做什么 | 配套客户端 | 原版客户端 |
+| --- | --- | --- |
+| 改 `volume`（含调到0再恢复） | 立即改变活跃唱片的增益；0时静音但保留播放进度，恢复后可继续。 | 不受 V 影响。 |
+| 改 `audibleRadius`（含调到0再恢复） | 立即改变活跃唱片的线性衰减半径；A=0时静音，恢复后可继续。A≤R。 | 不受 A 影响。 |
+| 缩小 `sendRadius` 到某配套玩家距离以内，或 `keep-original` 下提高它使其超出 | 该玩家立即收到停止，不再残留自定义可听距离。 | 其他原版收件人的原生范围仍由模式决定。 |
+| 在 `follow-range` 下缩小 R，使某原版玩家落到 R 外 | 若该配套玩家也在新范围外，停止。 | 该玩家立即收到原版停止事件，循环音乐停止。 |
+| 改优先级/边界/删除/禁用，导致该唱片的有效策略变化 | 仍被允许且有实例的：更新参数；`disable` 后在原版64范围内恢复原版基础增益与衰减，不再受旧倍率影响。 | 始终原生衰减；只有新收件资格不再允许时才停止已收到的实例。 |
+| 扩大范围，让此前没收到起播的玩家现在应能听 | **不能从曲目中段加入**，等下一次起播。已经持有实例但只受原版处理的配套玩家可以升级。 | 只发原版包，不改变原生听感；新玩家若此前未收包，同样等下一次起播。 |
 
-- 区域数据：世界主存档的 `soundreach:regions` SavedData，编码为带 `schemaVersion=1` 的 JSON。坏存档不会被悄悄覆盖：日志报错并整体禁用自定义路由回退原版，直到管理员明确修改配置或修复文件；修改前请保留备份。
-- 核心纯逻辑位于 `src/main/java/org/soundreach/core`（策略校验、区域匹配、JSON 编解码）；平台集成分在 `persist`、`server`、`command`、`net`、`mixin`。配套客户端在 `src/client/java`。客户端与服务端共享同一个协议版本号 1。
-- 单元测试：`./gradlew test`。开发用服务端：`./gradlew runServer`（首次需接受测试目录的 EULA，不要将 run 目录提交到仓库）。
-- 本地验收（0.1.0-dev）：`clean test build` 成功，核心逻辑 8 项测试通过；开发服务端实际加载两个服务端 Mixin，指令创建/修改/保存并在重启后读回配置成功；红石激活区域内外音符盒、物品写入区域内外唱片机均正常执行且日志无异常。开发客户端也已完成一次启动烟测：首次运行发现并修正了 `SoundEngineMixin` 的两个目标描述符拼写错误，重跑后客户端成功完成 Mixin 变换、初始化 OpenAL 并进入 `Sound engine started`，没有再出现本模组的变换异常（日志中的离线开发账号 Realms/认证错误与模组无关）。尚未完成的验证：未让客户端实际入服并触发受控声音，因此未做真实听感、网络抓包或两名玩家边界测试，也未量化配套客户端 OpenAL 输出，尚未在最终 Linux 主机实测；上线前请按实际客户端/服务器环境验收。
-- 协议兼容只承诺本版本声明的 26.1.2；游戏更新后需重新核对目标方法签名、事件路径与衰减实现，不能假定二进制兼容。
-- 开源前应确认依赖许可与目标 Minecraft 版本；本仓库没有带入 Mojang 的游戏 JAR、服务器 JAR 或任何账号/服务器凭据。`run/`、`build/`、`.gradle/` 已在忽略列表中。
+**扩大需要重新起播的细节**：如果先用 `R=24 follow-range` 起播，只有 24 格内的玩家收到过起播；之后再改 R=160，25..160 格的人从未创建这张唱片的声音实例，实时发送参数也无可附着的通道。请停止/取出唱片再重新插入，或先用覆盖目标距离的策略再起播。若起播时没有策略、后来才 `enable` 一个更大范围：原本在64格内的配套玩家持有原版实例，可立刻升级；64..160格内原先完全没有收件的配套玩家仍要等下次起播。
+
+**范围不是移动触发的一次性判定**：R 在起播和每次指令对账时决定谁有资格持有事件。玩家之后自行走出 R 不会被服务器持续截断；配套客户端的 A 衰减仍由客户端按实时距离连续计算。之后再改指令才会按当时的玩家位置重新对账；已经被停止的玩家不会因再次扩大而中途自动恢复。唱片正常播放结束、取出或破坏时，服务端仍按原版停止路径收尾。
+
+**音符盒没有“活跃实例追踪”**：它是一次性发声，改 V/A/R 不会变声或追溯已播放的声音；下一次红石触发用新值。
+
+## 自然衰减怎样实现
+
+配套客户端没有预先按方块坐标把音量“切段”，而是把服务端策略应用到原版声音通道：
+
+1. 服务端决定谁有资格收到事件，并在包中附带区域策略；原版客户端永远不接收私有倍率。
+2. 配套客户端保留原版按玩家滑杆/类别/主音量算出的基础增益 **G₀**，把该活跃通道的增益乘上 **V**。
+3. 同时把该通道的原生线性衰减半径设为 **A**。OpenAL 随声源与听众的真实距离连续计算因子，所以远处的减小是平滑的，没有每格跳档；不需要客户端每 tick 手动改音量，也不是低通滤波或混响。
+
+有效增益：
+
+```
+G(d) = G₀ × V × clamp(1 - d / A, 0, 1)
+```
+
+例如 R=160、A=160、V=1：在声源处是原版基础响度，40格是75%，80格是50%，120格是25%，159格接近0，160格起为零。V 是整体倍率（0.5使各距离都乘一半），A 是衰减坡长（越大衰减越缓）；R 只决定谁收得到事件。V=1 时不会叠加第二套距离衰减；V 最大4可让近处更响，不改变零点位置。细节与原版初始化/回退过程在[技术设计](docs/TECHNICAL.md#6-配套客户端怎样保持原版并实现可调的自然衰减)。
+
+## 数据、兼容与排错
+
+- 配置保存在存档主世界的 `soundreach:regions`（JSON `schemaVersion=1`）；不包含玩家声音参数。备份世界即可备份配置。损坏存档会报错并整体回退原版，不会悄悄覆盖；先备份再修复或删除该数据。
+- 游戏版本与模组环境固定在 26.1.2 / Fabric；原版客户端无需安装任何东西即可进服。模组只管理上述原版音符盒与唱片机路径，`/playsound`、命令音源、其他方块和其他模组的自定义声音保持原样。资源包替换唱片曲目/声音定义仍正常。
+- 配套客户端只在收到服务端下发的策略后对相应事件生效；握手版本不符、畸形参数或未配置区域都走原版。私有更新按连接发送，不写成全服广播。
+- 唱片改参数没反应时依次检查：两端是否都换成 0.2.0-dev 并重启；服务端控制台的修改是否成功；`info` 中生效的是 `jukebox` 策略且区域覆盖声源方块；你属于调参前已收到起播的收件人；若你是原版客户端，V 与 A 本来就不会生效。
+- 原版客户端在 24 格仍听得到是 `keep-original` 的预期；要它也停，改用 `follow-range`，或检查是否有更高优先级区域覆盖了同一方块。
+- 服务端可加 JVM 系统属性 `-Dsoundreach.debug=true` 查看 `START/UPDATE/RESTORE/STOP` 对账诊断；默认不输出这些日志。它记录服务端决策，不是客户端扬声器实测。
+
+## 上线前验收清单
+
+本机已完成的检查与仍缺的实测见下节。到你的测试服后建议这样验收并记录结果：
+
+1. 服务端与原版客户端、配套客户端各一名，按区域策略 `R=160,A=160,V=1,keep-original` 播放唱片。原版玩家超过64格不应听到；配套玩家在64..160内应能听到随距离平滑减小的声音。
+2. 唱片保持播放，配套玩家听音量变化：`volume 0.25`、`volume 0`、`volume 1`；再改 `audible 80`、恢复160。应即时生效且不用重播；原版玩家听感不被这些值改变。
+3. 改 `follow-range` 并把 `radius` 压到24：距离≥24的原版与配套玩家应立即无声；距离<24的配套玩家仍线性衰减。只测配套缩小时可用 `keep-original`，确认原版玩家仍原版。
+4. 新起播一张有策略唱片后 `disable`：64格内配套玩家应回到原版衰减与增益；然后重新启用/修改其它字段，验证没有旧倍率残留。另测唱片自然结束、取出、玩家离开，以及服务端重启后区域定义仍在。
+
+## 开发
+
+```bash
+# Linux/macOS；Windows 用 gradlew.bat。首次需要网络拉取 Gradle 与 Minecraft/Fabric 依赖
+./gradlew clean test build
+# 产物：build/libs/soundreach-0.2.0-dev.jar（及 -sources.jar）
+```
+
+- 需要 JDK 25。开发运行任务：`./gradlew runServer` / `./gradlew runClient`；`run/`、`build/`、`.gradle/` 已忽略，不要提交测试存档、日志、令牌或私人服务器配置。
+- v2 的本地验证：最终 `0.2.0-dev` 干净构建成功，11 项纯逻辑 JUnit 全部通过（0 失败、0 跳过）；开发客户端启动烟测中（当时运行时版本号尚为 `0.1.0-dev`，客户端源码与最终版一致），三份客户端 Mixin 均被应用、OpenAL 初始化且客户端声音引擎启动，日志无 Mixin 应用异常。旧版的实机验证只覆盖音符盒与原版发包等已有行为，不能证明本版唱片机的实时更新。**尚未完成**对真实服务器的多玩家听感、抓包或声学仪器测量，也未在真实会话中验证活跃唱片通道的调参效果；单元测试和启动初始化不等于已经听到。上线前请按上面的验收清单在你的服务器确认。
+- 源码采用官方 Mojang 类名映射，服务端逻辑在 `src/main/java`，可选客户端在 `src/client/java`，纯逻辑与单元测试在 `core`、`src/test/java`。实现原理、协议和失败模式见 [docs/TECHNICAL.md](docs/TECHNICAL.md)。
+
+## 许可与仓库
+
+本仓库为私有开发仓库，稳定后再决定公开与许可证；依赖的 Fabric API、Fabric Loader、Minecraft 各自适用其原有许可。仓库不包含 Mojang 的游戏/服务端 JAR、账号或服务器凭据。

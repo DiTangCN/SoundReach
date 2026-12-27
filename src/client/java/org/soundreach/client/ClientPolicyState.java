@@ -4,6 +4,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.soundreach.core.Policy;
+import org.soundreach.core.PolicyAction;
 import org.soundreach.core.SoundKind;
 import org.soundreach.core.VanillaMode;
 import org.soundreach.net.HelloPayload;
@@ -14,7 +15,6 @@ public final class ClientPolicyState {
     private static final long TTL_NANOS = 10_000_000_000L;
     private static final int MAX_PENDING = 4096;
     private static final Map<Long, Pending> NOTES = new LinkedHashMap<>();
-    private static final Map<Long, Pending> JUKEBOXES = new LinkedHashMap<>();
     private static final ThreadLocal<Policy> NOTE_HINT = new ThreadLocal<>();
 
     private ClientPolicyState() {}
@@ -23,20 +23,31 @@ public final class ClientPolicyState {
 
     /** Called on the network thread. Invalid versions and numeric fields are dropped without throwing. */
     public static void accept(PolicyPayload payload) {
-        Policy policy;
+        Policy policy = null;
         SoundKind kind;
+        PolicyAction action;
         try {
             if (payload.protocolVersion() != HelloPayload.PROTOCOL_VERSION) return;
             SoundKind[] kinds = SoundKind.values();
             if (payload.kind() < 0 || payload.kind() >= kinds.length) return;
+            PolicyAction[] actions = PolicyAction.values();
+            if (payload.action() < 0 || payload.action() >= actions.length) return;
             VanillaMode[] modes = VanillaMode.values();
             if (payload.mode() < 0 || payload.mode() >= modes.length) return;
             kind = kinds[payload.kind()];
-            policy = new Policy(payload.sendRadius(), payload.audibleRadius(), payload.volume(), modes[payload.mode()]);
+            action = actions[payload.action()];
+            // RESTORE ignores the numeric placeholder; all other actions must pass Policy validation.
+            if (action != PolicyAction.RESTORE) {
+                policy = new Policy(payload.sendRadius(), payload.audibleRadius(), payload.volume(), modes[payload.mode()]);
+            }
         } catch (RuntimeException ignored) {
             return;
         }
-        put(kind == SoundKind.NOTES ? NOTES : JUKEBOXES, payload.key(), policy);
+        if (kind == SoundKind.NOTES) {
+            if (action == PolicyAction.START) put(NOTES, payload.key(), policy);
+        } else {
+            ClientJukeboxAudio.accept(action, policy, payload.key());
+        }
     }
 
     private static synchronized void put(Map<Long, Pending> map, long key, Policy policy) {
@@ -71,13 +82,9 @@ public final class ClientPolicyState {
         return policy;
     }
 
-    public static Policy takeJukebox(long blockPosKey) {
-        return take(JUKEBOXES, blockPosKey);
-    }
-
     public static synchronized void clear() {
         NOTES.clear();
-        JUKEBOXES.clear();
         NOTE_HINT.remove();
+        ClientJukeboxAudio.clear();
     }
 }
